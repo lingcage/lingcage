@@ -143,8 +143,11 @@ pub enum Error {
     #[error("invalid physical address width: {0}")]
     PhysicalAddressWidth(&'static str),
     /// Failed to open or set up a host PCI function named in `Config::vfio`.
-    #[error("failed to attach VFIO device")]
-    Vfio(#[source] std::io::Error),
+    #[error("Failed to add VFIO device {}", .0.display())]
+    Vfio(PathBuf, #[source] std::io::Error),
+    /// Failed to create the VFIO DMA domain or map guest RAM into it.
+    #[error("Failed to set up VFIO DMA domain")]
+    VfioDma(#[source] std::io::Error),
     /// `Config::vfio` names functions the guest can not take.
     #[error("invalid VFIO configuration: {0}")]
     VfioConfig(&'static str),
@@ -601,8 +604,9 @@ fn validate_vfio(config: &Config, restored: bool) -> Result<()> {
     }
     let mut paths = std::collections::HashSet::new();
     for path in &config.vfio {
-        let path = std::fs::canonicalize(path).map_err(Error::Vfio)?;
-        if !paths.insert(path) {
+        let canonical =
+            std::fs::canonicalize(path).map_err(|err| Error::Vfio(path.clone(), err))?;
+        if !paths.insert(canonical) {
             return Err(Error::VfioConfig("duplicate PCI device"));
         }
     }
@@ -1278,7 +1282,7 @@ impl<H: Hypervisor> Machine<H> {
         if !config.vfio.is_empty() {
             use crate::devices::pci::vfio::{DmaDomain, VfioPci};
             let domain =
-                DmaDomain::new(vm.create_vfio_device()?, ram.clone()).map_err(Error::Vfio)?;
+                DmaDomain::new(vm.create_vfio_device()?, ram.clone()).map_err(Error::VfioDma)?;
             let pci = pci
                 .as_ref()
                 .ok_or(Error::VfioConfig("requires a PCI bus"))?;
@@ -1291,10 +1295,10 @@ impl<H: Hypervisor> Machine<H> {
                     vm.create_msi_sender()?,
                     vec![(PCI_WINDOW_AT, PCI_WINDOW_SIZE), high],
                 )
-                .map_err(Error::Vfio)?;
+                .map_err(|err| Error::Vfio(path.clone(), err))?;
                 pci.with(|pci| pci.add_device(Box::new(device)))?;
             }
-            domain.map_ram().map_err(Error::Vfio)?;
+            domain.map_ram().map_err(Error::VfioDma)?;
         }
 
         // The description names the devices on the bus with their lines, so
@@ -2011,6 +2015,66 @@ mod tests {
             Ok(()) => "taken",
             Err(Error::VfioConfig(why)) => why,
             Err(other) => panic!("refused as {other:?}"),
+        }
+    }
+
+    #[cfg(all(feature = "vfio", target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn test_vfio_error_names_device_path() {
+        let missing = PathBuf::from("/nonexistent/vfio-device");
+        let config = Config {
+            payload: Payload::Firmware {
+                image: PathBuf::from("firmware.fd"),
+            },
+            vfio: vec![missing.clone()],
+            ..Default::default()
+        };
+        match validate_vfio(&config, false).unwrap_err() {
+            Error::Vfio(path, source) => {
+                assert_eq!(path, missing);
+                assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+                assert_eq!(
+                    Error::Vfio(path, source).to_string(),
+                    format!("Failed to add VFIO device {}", missing.display())
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[cfg(all(
+        feature = "vfio",
+        feature = "kvm",
+        target_arch = "x86_64",
+        target_os = "linux"
+    ))]
+    #[test]
+    fn test_place_vfio_error_names_device_path() {
+        use crate::boot::pvh::tests::firmware;
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        // `/dev/null` passes validation but is not a PCI function in sysfs.
+        let image = std::env::temp_dir().join(format!("lingcore-vfio-err-{}", std::process::id()));
+        std::fs::write(&image, firmware(&[0xf4], 0x10_0000, Some(0x10_0000))).unwrap();
+        let config = Config {
+            vcpus: 1,
+            payload: Payload::Firmware {
+                image: image.clone(),
+            },
+            memory: 16 << 20,
+            confine: None,
+            vfio: vec![PathBuf::from("/dev/null")],
+            ..Default::default()
+        };
+        let hv = KvmHv::new().unwrap();
+        let result = Machine::new(&hv, &config, Vec::new());
+        std::fs::remove_file(&image).unwrap();
+        match result {
+            Err(Error::Vfio(path, _)) => assert_eq!(path, PathBuf::from("/dev/null")),
+            // Hosts without /dev/vfio/vfio stop at the container first.
+            Err(Error::VfioDma(_)) => {}
+            Err(other) => panic!("unexpected error: {other:?}"),
+            Ok(_) => panic!("assembled a guest from /dev/null"),
         }
     }
 

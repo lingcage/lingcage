@@ -158,6 +158,9 @@
   0.2.0 API.
 - \[[#39](https://github.com/lingcage/lingcage/pull/39)\] `Vm::Memory` is `'static`, breaking the
   0.2.0 API.
+- \[[#44](https://github.com/lingcage/lingcage/pull/44)\] `machine::Error::Vfio` takes the sysfs
+  path of the function that could not be added, and DMA domain setup failures report
+  `machine::Error::VfioDma`, breaking the 0.2.0 API.
 
 ### Fixed
 
