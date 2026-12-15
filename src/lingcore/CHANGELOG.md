@@ -161,6 +161,9 @@
 - \[[#44](https://github.com/lingcage/lingcage/pull/44)\] `machine::Error::Vfio` takes the sysfs
   path of the function that could not be added, and DMA domain setup failures report
   `machine::Error::VfioDma`, breaking the 0.2.0 API.
+- \[[#45](https://github.com/lingcage/lingcage/pull/45)\] `seccomp::Thread::Vcpu` takes `vfio_fds`
+  in place of `vfio`, limiting `pread64` and `pwrite64` on vCPU threads to the assigned VFIO
+  devices, and `seccomp::Thread` is no longer `Copy`, breaking the 0.2.0 API.
 
 ### Fixed
 

@@ -8,7 +8,7 @@
 mod config;
 
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -290,6 +290,12 @@ pub struct VfioPci {
     active: Option<(u32, usize)>,
     // Last, so physical devices and their mappings close before DMA RAM.
     _domain: Arc<DmaDomain>,
+}
+
+impl AsRawFd for VfioPci {
+    fn as_raw_fd(&self) -> RawFd {
+        self.device.as_raw_fd()
+    }
 }
 
 impl VfioPci {
