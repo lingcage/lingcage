@@ -196,3 +196,6 @@
 - \[[#24](https://github.com/lingcage/lingcage/pull/24)\] Fix diagnostics blocking on a full stderr:
   the exit path, device, console-log and CLI holding threads log under `no_wait`, dropping lines a
   full sink cannot take at once instead of stalling `--timeout`.
+- \[[#46](https://github.com/lingcage/lingcage/pull/46)\] Retry VFIO MSI and MSI-X setup with fewer
+  vectors when the host cannot allocate the requested count, instead of leaving the function with no
+  vectors enabled.
