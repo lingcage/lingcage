@@ -12,11 +12,12 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use vfio_bindings::bindings::vfio::*;
 use vfio_ioctls::{VfioContainer, VfioDevice, VfioRegionInfoCap};
 use vmm_sys_util::eventfd::EventFd;
-use vmm_sys_util::ioctl::ioctl_with_mut_ref;
+use vmm_sys_util::ioctl::{ioctl_with_mut_ref, ioctl_with_ptr};
+use vmm_sys_util::ioctl_io_nr;
 
 use crate::devices::bus::floating;
 use crate::devices::pci::msix::{self, ENTRY};
@@ -120,6 +121,71 @@ impl Drop for DmaDomain {
             }
         }
         // The container field closes before the RAM field is dropped.
+    }
+}
+
+// vfio-ioctls wraps this call as Result<()>, dropping the positive count the
+// kernel returns when it can allocate fewer vectors than requested.
+ioctl_io_nr!(VFIO_DEVICE_SET_IRQS, VFIO_TYPE.into(), VFIO_BASE + 10);
+
+/// Enable `events` of interrupt `kind` on `device`. Returns 0 when all were
+/// enabled, or the number of vectors the host can provide when fewer were
+/// available.
+fn set_irqs(device: &VfioDevice, kind: u32, events: &[RawFd]) -> io::Result<usize> {
+    let header = std::mem::size_of::<vfio_irq_set>();
+    let mut buf = vec![0u8; header + std::mem::size_of_val(events)];
+    let set = vfio_irq_set {
+        argsz: buf.len() as u32,
+        flags: VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER,
+        index: kind,
+        start: 0,
+        count: events.len() as u32,
+        data: Default::default(),
+    };
+    // SAFETY: `buf` has room for `set` followed by `events.len()` i32 fds.
+    unsafe {
+        std::ptr::write_unaligned(buf.as_mut_ptr().cast::<vfio_irq_set>(), set);
+        std::ptr::copy_nonoverlapping(
+            events.as_ptr().cast::<u8>(),
+            buf.as_mut_ptr().add(header),
+            std::mem::size_of_val(events),
+        );
+    }
+    // SAFETY: `buf` holds `vfio_irq_set` and its trailing eventfd array for
+    // the duration of the call.
+    let rc = unsafe { ioctl_with_ptr(device, VFIO_DEVICE_SET_IRQS(), buf.as_ptr()) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(rc as usize)
+}
+
+/// Enable `requested` vectors of `kind` through `enable`, retrying with the
+/// count the host offers when it can provide fewer.
+fn allocate_vectors(
+    kind: u32,
+    requested: usize,
+    mut enable: impl FnMut(usize) -> io::Result<usize>,
+) -> io::Result<usize> {
+    let mut wanted = requested;
+    loop {
+        let offered = enable(wanted)?;
+        if offered == 0 {
+            return Ok(wanted);
+        }
+        // MSI vectors share a power-of-two block; MSI-X vectors are independent.
+        let next = if kind == VFIO_PCI_MSI_IRQ_INDEX && offered > 0 {
+            1 << (usize::BITS - 1 - offered.leading_zeros())
+        } else {
+            offered
+        };
+        if next == 0 || next >= wanted {
+            return Err(io::Error::other(
+                "VFIO offered no smaller interrupt vector count",
+            ));
+        }
+        warn!("VFIO interrupt mode {kind}: host offered {next} of {wanted} vectors");
+        wanted = next;
     }
 }
 
@@ -511,6 +577,42 @@ impl VfioPci {
         )
     }
 
+    /// Program the KVM routes of MSI-X and MSI vectors for `msi_count` enabled
+    /// MSI vectors. MSI-X vectors past `msix_count` stay masked.
+    fn program_vectors(
+        &mut self,
+        msix_enabled: bool,
+        function_mask: bool,
+        msix_count: usize,
+        msi_count: usize,
+    ) -> io::Result<()> {
+        for (i, (vector, entry)) in self
+            .msix
+            .iter_mut()
+            .zip(self.entries.as_chunks::<ENTRY>().0)
+            .enumerate()
+        {
+            let (address, data) = msix::message(entry);
+            vector.program(
+                address,
+                data,
+                !msix_enabled || function_mask || msix::masked(entry) || i >= msix_count,
+            )?;
+        }
+        if let Some(msi) = self.config.msi {
+            let address = self
+                .config
+                .read(msi.address(), if msi.wide { 8 } else { 4 });
+            let data = self.config.read(msi.data(), 2) as u32;
+            let mask = msi.mask().map_or(0, |at| self.config.read(at, 4) as u32);
+            for (i, vector) in self.msi.iter_mut().enumerate() {
+                let (data, masked) = msi_route(i, msi_count, data, mask);
+                vector.program(address, data, masked)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Enable in the function the interrupts the guest enabled, MSI-X before
     /// MSI, and route each vector to the message the guest programmed.
     fn interrupts(&mut self) -> io::Result<()> {
@@ -533,48 +635,40 @@ impl VfioPci {
             self.device.disable_irq(kind).map_err(io::Error::other)?;
             self.active = None;
         }
-        for (vector, entry) in self
-            .msix
-            .iter_mut()
-            .zip(self.entries.as_chunks::<ENTRY>().0)
-        {
-            let (address, data) = msix::message(entry);
-            vector.program(
-                address,
-                data,
-                !msix_enabled || function_mask || msix::masked(entry),
-            )?;
-        }
-        if let Some(msi) = self.config.msi {
-            let address = self
-                .config
-                .read(msi.address(), if msi.wide { 8 } else { 4 });
-            let data = self.config.read(msi.data(), 2) as u32;
-            let mask = msi.mask().map_or(0, |at| self.config.read(at, 4) as u32);
-            for (i, vector) in self.msi.iter_mut().enumerate() {
-                let (data, masked) = msi_route(i, count, data, mask);
-                vector.program(address, data, masked)?;
-            }
-        }
+        let msix_count = match self.active {
+            Some((VFIO_PCI_MSIX_IRQ_INDEX, n)) => n,
+            _ => self.msix.len(),
+        };
+        self.program_vectors(msix_enabled, function_mask, msix_count, count)?;
         if next != self.active
-            && let Some((kind, count)) = next
+            && let Some((kind, requested)) = next
         {
-            let vectors = if kind == VFIO_PCI_MSI_IRQ_INDEX {
-                &self.msi
+            let events: Vec<RawFd> = if kind == VFIO_PCI_MSI_IRQ_INDEX {
+                self.msi.iter().map(|v| v.event.as_raw_fd()).collect()
             } else {
-                &self.msix
+                self.msix.iter().map(|v| v.event.as_raw_fd()).collect()
             };
-            self.device
-                .enable_irq(
-                    kind,
-                    vectors[..count]
-                        .iter()
-                        .map(|vector| &vector.event)
-                        .collect(),
-                )
-                .map_err(io::Error::other)?;
-            info!("VFIO interrupt mode {kind}, {count} vectors enabled");
-            self.active = next;
+            let enabled = allocate_vectors(kind, requested, |n| {
+                set_irqs(&self.device, kind, &events[..n])
+            })?;
+            if enabled < requested {
+                if kind == VFIO_PCI_MSI_IRQ_INDEX {
+                    self.config.limit_msi_enabled(enabled);
+                }
+                let msi_count = if kind == VFIO_PCI_MSI_IRQ_INDEX {
+                    enabled
+                } else {
+                    count
+                };
+                let msix_count = if kind == VFIO_PCI_MSIX_IRQ_INDEX {
+                    enabled
+                } else {
+                    msix_count
+                };
+                self.program_vectors(msix_enabled, function_mask, msix_count, msi_count)?;
+            }
+            info!("VFIO interrupt mode {kind}, {enabled} vectors enabled");
+            self.active = Some((kind, enabled));
         }
         Ok(())
     }
@@ -933,6 +1027,42 @@ mod tests {
         // The register names the BAR in its low bits.
         let table = Table::new(0x2003, 9 * 16);
         assert_eq!((table.bar, table.offset), (3, 0x2000));
+    }
+
+    #[test]
+    fn test_allocate_vectors_retries_short_host_offer() {
+        let mut asked = Vec::new();
+        let enabled = allocate_vectors(VFIO_PCI_MSI_IRQ_INDEX, 8, |n| {
+            asked.push(n);
+            Ok(match n {
+                8 => 3,
+                2 => 1,
+                1 => 0,
+                _ => panic!("unexpected retry count {n}"),
+            })
+        })
+        .unwrap();
+        assert_eq!(enabled, 1);
+        assert_eq!(asked, [8, 2, 1]);
+
+        let mut asked = Vec::new();
+        let enabled = allocate_vectors(VFIO_PCI_MSIX_IRQ_INDEX, 8, |n| {
+            asked.push(n);
+            Ok(if n == 8 { 5 } else { 0 })
+        })
+        .unwrap();
+        assert_eq!(enabled, 5);
+        assert_eq!(asked, [8, 5]);
+
+        // A kernel that keeps offering the same count must not loop forever.
+        assert!(
+            allocate_vectors(VFIO_PCI_MSI_IRQ_INDEX, 4, |_| Ok(4)).is_err(),
+            "non-decreasing offer accepted"
+        );
+        assert!(
+            allocate_vectors(VFIO_PCI_MSI_IRQ_INDEX, 4, |_| Ok(0)).is_ok(),
+            "full allocation refused"
+        );
     }
 
     #[test]

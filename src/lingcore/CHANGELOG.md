@@ -167,6 +167,9 @@
 
 ### Fixed
 
+- \[[#46](https://github.com/lingcage/lingcage/pull/46)\] Retry VFIO MSI and MSI-X setup with fewer
+  vectors when the host cannot allocate the requested count, instead of leaving the function with no
+  vectors enabled.
 - \[[#1](https://github.com/lingcage/lingcage/pull/1)\] Fix template length of block device.
 - \[[#2](https://github.com/lingcage/lingcage/pull/2)\] Fix four reads rustc 1.98 refuses: drop
   three unused imports and take a constant chunk by `as_chunks_mut`.
