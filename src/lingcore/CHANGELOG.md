@@ -199,3 +199,5 @@
 - \[[#46](https://github.com/lingcage/lingcage/pull/46)\] Retry VFIO MSI and MSI-X setup with fewer
   vectors when the host cannot allocate the requested count, instead of leaving the function with no
   vectors enabled.
+- \[[#47](https://github.com/lingcage/lingcage/pull/47)\] Count only MMIO virtio devices against
+  `VIRTIO_DEVICES`, so devices on the PCI bus no longer count against it.
