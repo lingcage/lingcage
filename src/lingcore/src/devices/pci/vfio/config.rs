@@ -399,6 +399,16 @@ impl Config {
         }
     }
 
+    /// Clamp the enabled MSI vectors in `Message Control` to `count`, a
+    /// power of two the host allocated.
+    pub fn limit_msi_enabled(&mut self, count: usize) {
+        if let Some(msi) = self.msi {
+            let control = self.bytes[msi.control()];
+            let power = count.trailing_zeros() as u8;
+            self.bytes[msi.control()] = (control & !MSI_ENABLED) | (power << 4);
+        }
+    }
+
     /// Returns the vectors of the MSI-X capability, none without one.
     pub fn msix_vectors(&self) -> usize {
         self.msix.map_or(0, |at| {
@@ -509,6 +519,20 @@ mod tests {
         assert_eq!(config.read(0x40, 1), 5);
         assert!(config.emulated[0x44]);
         assert_eq!(config.read(0x3d, 1), 0);
+    }
+
+    #[test]
+    fn test_limit_msi_enabled_updates_control() {
+        let mut config = gpu();
+        let at = config.msi.unwrap().control();
+        config.write_byte(at, MSI_ENABLE | (2 << 4));
+        assert_eq!(config.msi_enabled(), 4);
+        config.limit_msi_enabled(2);
+        assert_eq!(config.msi_enabled(), 2);
+        assert_eq!(
+            u64::from(config.read(at, 1) as u8 & MSI_WRITABLE),
+            u64::from(MSI_ENABLE | (1 << 4))
+        );
     }
 
     #[test]
