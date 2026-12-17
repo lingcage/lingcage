@@ -197,7 +197,7 @@ pub enum Error {
     #[error("guest takes at most {SHARES} shared directories, {0} were named")]
     TooManyShares(usize),
     /// `Config` asks for more virtio devices than the machine has lines.
-    #[error("guest takes at most {VIRTIO_DEVICES} virtio devices, {0} were named")]
+    #[error("guest takes at most {VIRTIO_DEVICES} virtio devices on MMIO, {0} were named")]
     TooManyDevices(usize),
     /// A shared directory could not be opened.
     #[error("failed to share a directory")]
@@ -614,16 +614,36 @@ fn validate_vfio(config: &Config, restored: bool) -> Result<()> {
     Ok(())
 }
 
-/// Returns the number of virtio devices, the entropy source, plus the
-/// disk, the channel and the network link, each one if named in
-/// `Config`.
-fn virtio_count(config: &Config) -> u8 {
-    1 + config.disks.len() as u8
-        + config.shares.len() as u8
-        + u8::from(!config.ports.is_empty())
-        + u8::from(config.channel.is_some())
-        + u8::from(config.network.is_some())
-        + u8::from(config.balloon)
+/// Returns whether the machine has a PCI bus.
+fn has_pci(config: &Config) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return config.pci.placed(&config.payload);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = config;
+        false
+    }
+}
+
+/// Returns the number of virtio devices placed on MMIO rather than on the
+/// PCI bus, which uses MSI-X and no MMIO interrupt lines.
+fn mmio_count(config: &Config) -> Result<u8> {
+    let pci = has_pci(config);
+    let on_mmio = |transport: Transport| -> Result<bool> { Ok(!transport.on_pci(pci)?) };
+    let mut count = u8::from(on_mmio(Transport::Auto)?)
+        + u8::from(!config.ports.is_empty() && on_mmio(Transport::Auto)?)
+        + u8::from(config.balloon && on_mmio(Transport::Auto)?);
+    for transport in config
+        .disks
+        .iter()
+        .map(|disk| disk.transport)
+        .chain(config.shares.iter().map(|share| share.transport))
+        .chain(config.channel.iter().map(|channel| channel.transport))
+        .chain(config.network.iter().map(|network| network.transport))
+    {
+        count += u8::from(on_mmio(transport)?);
+    }
+    Ok(count)
 }
 
 /// Returns MMIO address of virtio register block `slot` of the blocks
@@ -1091,7 +1111,7 @@ impl<H: Hypervisor> Machine<H> {
         if config.shares.len() > SHARES {
             return Err(Error::TooManyShares(config.shares.len()));
         }
-        let devices = usize::from(virtio_count(config));
+        let devices = usize::from(mmio_count(config)?);
         if devices > VIRTIO_DEVICES {
             return Err(Error::TooManyDevices(devices));
         }
@@ -2279,7 +2299,7 @@ mod tests {
                 )],
                 ..Default::default()
             };
-            let named = usize::from(virtio_count(&config));
+            let named = usize::from(mmio_count(&config).unwrap());
             assert!(named > VIRTIO_DEVICES, "{named} devices fit the lines");
             assert!(matches!(
                 Machine::new(&hv, &config, Vec::new()),
@@ -2359,6 +2379,49 @@ mod tests {
     }
 
     #[test]
+    fn test_pci_devices_do_not_count_against_mmio_slots() {
+        let mut config = Config {
+            payload: Payload::Firmware {
+                image: PathBuf::from("firmware.fd"),
+            },
+            disks: (0..DISKS).map(|_| Disk::writable("/dev/null")).collect(),
+            shares: (0..SHARES)
+                .map(|at| Share {
+                    tag: format!("tag{at}"),
+                    at: PathBuf::from("/tmp"),
+                    writable: false,
+                    transport: Transport::Auto,
+                })
+                .collect(),
+            ports: vec![(
+                "port".to_string(),
+                PathBuf::from("/tmp/port.sock"),
+                Reach::Listen,
+            )],
+            ..Default::default()
+        };
+        assert!(virtio_total(&config) > VIRTIO_DEVICES);
+        assert_eq!(mmio_count(&config).unwrap(), 0);
+        config.disks[0].transport = Transport::Mmio;
+        assert_eq!(mmio_count(&config).unwrap(), 1);
+        config.pci = Switch::Off;
+        assert_eq!(
+            usize::from(mmio_count(&config).unwrap()),
+            virtio_total(&config)
+        );
+    }
+
+    /// Total virtio devices named in `config`, on either transport.
+    fn virtio_total(config: &Config) -> usize {
+        1 + config.disks.len()
+            + config.shares.len()
+            + usize::from(!config.ports.is_empty())
+            + usize::from(config.channel.is_some())
+            + usize::from(config.network.is_some())
+            + usize::from(config.balloon)
+    }
+
+    #[test]
     fn test_slot_per_disk() {
         // Entropy is on the first slot and a disk sits behind it, so a
         // guest with three disks holds four devices.
@@ -2370,13 +2433,13 @@ mod tests {
             },
             ..Default::default()
         };
-        assert_eq!(virtio_count(&config), 1);
+        assert_eq!(mmio_count(&config).unwrap(), 1);
         config.disks = vec![
             Disk::writable("a"),
             Disk::writable("b"),
             Disk::read_only("c"),
         ];
-        assert_eq!(virtio_count(&config), 4);
+        assert_eq!(mmio_count(&config).unwrap(), 4);
     }
 
     #[test]
