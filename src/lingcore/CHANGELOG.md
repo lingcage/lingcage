@@ -164,6 +164,8 @@
 - \[[#45](https://github.com/lingcage/lingcage/pull/45)\] `seccomp::Thread::Vcpu` takes `vfio_fds`
   in place of `vfio`, limiting `pread64` and `pwrite64` on vCPU threads to the assigned VFIO
   devices, and `seccomp::Thread` is no longer `Copy`, breaking the 0.2.0 API.
+- \[[#48](https://github.com/lingcage/lingcage/pull/48)\] Bind virtio PCI queue notifications to KVM
+  ioeventfds once the guest places BAR 0, so queue kicks after setup no longer exit to the VMM.
 
 ### Fixed
 

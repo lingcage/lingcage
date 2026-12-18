@@ -723,24 +723,42 @@ where
 }
 
 /// Add `device` to `bus` as the next PCI device, with one ioeventfd per
-/// queue. None is bound to a notify register, since the guest moves the
-/// BAR; a write there exits, and the transport signals the ioeventfd.
+/// queue bound to its notify register once the guest places BAR 0. Until
+/// then a notify write exits as MMIO and the transport signals the ioeventfd.
 fn place_virtio_pci<R>(
     bus: &Shared<PciBus>,
-    registry: &R,
+    registry: &Arc<R>,
     ram: &GuestRam,
     device: Box<dyn crate::devices::virtio::Device>,
 ) -> Result<Wired>
 where
-    R: IoeventFdRegistry,
+    R: IoeventFdRegistry + 'static,
     R::IoeventFd: 'static,
 {
-    let queues = device.queue_count();
-    let mut ioeventfds: Vec<Arc<dyn IoeventFd>> = Vec::with_capacity(usize::from(queues));
+    let queues = usize::from(device.queue_count());
+    let mut ioeventfds: Vec<Arc<dyn IoeventFd>> = Vec::with_capacity(queues);
+    let mut kernel_fds = Vec::with_capacity(queues);
     for _ in 0..queues {
-        ioeventfds.push(Arc::new(registry.create()?));
+        let fd = Arc::new(registry.create()?);
+        kernel_fds.push(fd.clone());
+        ioeventfds.push(fd);
     }
-    let transport = Shared::new(pci::Transport::new(device, ram.clone(), ioeventfds.clone()));
+    let mut transport = pci::Transport::new(device, ram.clone(), ioeventfds.clone());
+    let registry = Arc::clone(registry);
+    transport.on_notify_bar(move |queue, addr| {
+        let fd = &kernel_fds[queue];
+        match registry.deregister(fd) {
+            Ok(()) | Err(crate::hv::Error::Unregistered { .. }) => {}
+            Err(err) => return Err(std::io::Error::other(err)),
+        }
+        if let Some(addr) = addr {
+            registry
+                .register(fd, addr, 4, Some(queue as u64))
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    });
+    let transport = Shared::new(transport);
     bus.with(|bus| bus.add_device(Box::new(transport.clone())))?;
     Ok(Wired {
         transport: PlacedTransport::Pci(transport),
@@ -984,7 +1002,7 @@ pub struct Machine<H: Hypervisor> {
     device_threads: Vec<JoinHandle<Result<()>>>,
     /// Registry the ioeventfds were created from, kept while they are bound.
     #[expect(dead_code, reason = "kept for the bindings")]
-    registry: <H::Vm as Vm>::IoeventFdRegistry,
+    registry: Arc<<H::Vm as Vm>::IoeventFdRegistry>,
     /// One thread per started vCPU. `stop_vcpu` signals a vCPU through its
     /// handle.
     threads: Vec<JoinHandle<Result<VmExit>>>,
@@ -1021,6 +1039,7 @@ impl<H: Hypervisor> Machine<H> {
         // The ioeventfd is moved onto the device thread as an
         // `Arc<dyn IoeventFd>`.
         <<H::Vm as Vm>::IoeventFdRegistry as IoeventFdRegistry>::IoeventFd: 'static,
+        <H::Vm as Vm>::IoeventFdRegistry: 'static,
     {
         validate_vfio(config, false)?;
         let ram = GuestRam::new(&layout(config.memory))?;
@@ -1036,6 +1055,7 @@ impl<H: Hypervisor> Machine<H> {
         W: Write + Send + 'static,
         <H::Vm as Vm>::IrqSender: 'static,
         <<H::Vm as Vm>::IoeventFdRegistry as IoeventFdRegistry>::IoeventFd: 'static,
+        <H::Vm as Vm>::IoeventFdRegistry: 'static,
     {
         validate_vfio(config, true)?;
         let ram = GuestRam::cloned_from(&layout(config.memory), template)?;
@@ -1050,6 +1070,7 @@ impl<H: Hypervisor> Machine<H> {
         W: Write + Send + 'static,
         <H::Vm as Vm>::IrqSender: 'static,
         <<H::Vm as Vm>::IoeventFdRegistry as IoeventFdRegistry>::IoeventFd: 'static,
+        <H::Vm as Vm>::IoeventFdRegistry: 'static,
     {
         // The 64-bit window for host PCI functions ends at the width of the
         // guest, so a missing width is the width of the host.
@@ -1157,7 +1178,7 @@ impl<H: Hypervisor> Machine<H> {
         let mut genid = VmGenId::new(GENID_AT, Box::new(announce), drawn);
         genid.lay(&ram)?;
 
-        let registry = vm.create_ioeventfd_registry()?;
+        let registry = Arc::new(vm.create_ioeventfd_registry()?);
         let seed = File::open(ENTROPY_SOURCE).map_err(Error::Entropy)?;
         // Each device is placed in this order, with the transport it asks
         // for.
@@ -2356,6 +2377,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn test_pci_kick_bound_in_kvm_under_seccomp() {
+        use crate::boot::pvh::tests::firmware;
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        // Place BAR 0 of PCI device 1 at 0xc000_0000 and enable memory
+        // decoding through CF8/CFC, kick queue 0 at BAR 0 + 0x3000, power off.
+        let program = [
+            0xba, 0xf8, 0x0c, 0x00, 0x00, // mov edx, 0xcf8
+            0xb8, 0x10, 0x08, 0x00, 0x80, // mov eax, 0x80000810 (BAR 0)
+            0xef, // out dx, eax
+            0xba, 0xfc, 0x0c, 0x00, 0x00, // mov edx, 0xcfc
+            0xb8, 0x00, 0x00, 0x00, 0xc0, // mov eax, 0xc000_0000
+            0xef, // out dx, eax
+            0xba, 0xf8, 0x0c, 0x00, 0x00, // mov edx, 0xcf8
+            0xb8, 0x04, 0x08, 0x00, 0x80, // mov eax, 0x80000804 (Command)
+            0xef, // out dx, eax
+            0xba, 0xfc, 0x0c, 0x00, 0x00, // mov edx, 0xcfc
+            0x66, 0xb8, 0x02, 0x00, // mov ax, 2 (Memory Space Enable)
+            0x66, 0xef, // out dx, ax
+            0xc7, 0x05, 0x00, 0x30, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, // mov [0xc0003000], 0
+            0xba, 0x00, 0x06, 0x00, 0x00, // mov edx, 0x600
+            0xb0, 0x34, // mov al, 0x34
+            0xee, // out dx, al
+            0xf4, // hlt
+        ];
+        let id = std::process::id();
+        let image = std::env::temp_dir().join(format!("lingcore-pci-kick-{id}"));
+        std::fs::write(&image, firmware(&program, 0x10_0000, Some(0x10_0000))).unwrap();
+        let disk = std::env::temp_dir().join(format!("lingcore-pci-kick-disk-{id}"));
+        std::fs::write(&disk, vec![0u8; 1 << 20]).unwrap();
+        let config = Config {
+            vcpus: 1,
+            payload: Payload::Firmware {
+                image: image.clone(),
+            },
+            memory: 16 << 20,
+            confine: Some(Refusal::Trap),
+            disks: vec![Disk {
+                transport: Transport::Pci,
+                ..Disk::writable(&disk)
+            }],
+            ..Default::default()
+        };
+        let hv = KvmHv::new().unwrap();
+        let mut machine = Machine::new(&hv, &config, Vec::new()).unwrap();
+        std::fs::remove_file(&image).unwrap();
+        std::fs::remove_file(&disk).unwrap();
+        machine.start().unwrap();
+        assert_eq!(machine.wait().unwrap(), VmExit::Shutdown);
     }
 
     #[test]
