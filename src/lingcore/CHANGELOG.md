@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- \[[#48](https://github.com/lingcage/lingcage/pull/48)\] Bind virtio PCI queue notifications to KVM
+  ioeventfds once the driver sets `DRIVER_OK`, so queue kicks no longer exit to the VMM.
+
+### Changed
+
+- \[[#48](https://github.com/lingcage/lingcage/pull/48)\] `Machine::new` and `Machine::cloned`
+  require `Vm::IoeventFdRegistry` to be `'static`.
+
 ## 0.3.0
 
 ### Added
