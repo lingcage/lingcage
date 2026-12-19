@@ -131,6 +131,9 @@ fn capability(kind: u8, offset: u64, length: u64, more: &[u8]) -> Vec<u8> {
     body
 }
 
+/// Binds a queue's ioeventfd to its notify address, or unbinds it with `None`.
+type NotifyBinding = Box<dyn Fn(usize, Option<u64>) -> io::Result<()> + Send>;
+
 /// PCI transport placing a virtio [`Device`] on the PCI bus.
 pub struct Transport {
     core: Core,
@@ -141,6 +144,11 @@ pub struct Transport {
     /// One ioeventfd per queue, signalled by a write to its notify
     /// register. The device thread waits on them and serves the queue.
     ioeventfds: Vec<Arc<dyn IoeventFd>>,
+    /// Bind queue `usize`'s ioeventfd to a notify address, or unbind it
+    /// with `None` while BAR 0 is not decoded.
+    bind_notify: Option<NotifyBinding>,
+    /// Base of BAR 0 the queue ioeventfds are bound to, `None` while unbound.
+    notify_bar: Option<u64>,
     device_feature_select: u32,
     driver_feature_select: u32,
     /// MSI-X vector raised when the configuration changes.
@@ -198,12 +206,40 @@ impl Transport {
             pci,
             msix,
             ioeventfds,
+            bind_notify: None,
+            notify_bar: None,
             device_feature_select: 0,
             driver_feature_select: 0,
             config_vector: NO_VECTOR,
             queue_select: 0,
             vectors: vec![NO_VECTOR; queues],
         }
+    }
+
+    /// Bind each queue's ioeventfd to its notify register in BAR 0 as the
+    /// guest places BAR 0, and unbind it when BAR 0 moves or stops decoding.
+    pub(crate) fn on_notify_bar(
+        &mut self,
+        bind: impl Fn(usize, Option<u64>) -> io::Result<()> + Send + 'static,
+    ) {
+        self.bind_notify = Some(Box::new(bind));
+    }
+
+    /// Rebind the queue ioeventfds if BAR 0 moved since the last write.
+    fn rebind_notify(&mut self) -> io::Result<()> {
+        let Some(bind) = &self.bind_notify else {
+            return Ok(());
+        };
+        let bar = self.pci.bars().first().map(|bar| bar.address);
+        if bar == self.notify_bar {
+            return Ok(());
+        }
+        for queue in 0..self.ioeventfds.len() {
+            let addr = bar.map(|base| base + NOTIFY + queue as u64 * NOTIFY_STRIDE);
+            bind(queue, addr)?;
+        }
+        self.notify_bar = bar;
+        Ok(())
     }
 
     /// Returns device ID of the device behind transport.
@@ -535,6 +571,7 @@ impl PciDevice for Transport {
 
     fn write_config(&mut self, offset: u64, size: u8, value: u32) -> io::Result<()> {
         self.pci.write(offset, size, value);
+        self.rebind_notify()?;
         // The write may have enabled MSI-X or lifted the function mask.
         self.wake_if_due()
     }
@@ -759,6 +796,40 @@ mod tests {
         let mut bytes = [0u8; 2];
         ram.read(USED_RING + 2, &mut bytes).expect("used index");
         u16::from_le_bytes(bytes)
+    }
+
+    #[test]
+    fn test_notify_binding_follows_bar0() {
+        use std::sync::Mutex;
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        let (mut pci, _fds) = transport(Filler::default());
+        pci.on_notify_bar(move |queue, addr| {
+            recorded.lock().unwrap().push((queue, addr));
+            Ok(())
+        });
+        const BAR0: u64 = 0x10;
+        const COMMAND: u64 = 4;
+        // Probe BAR 0: no address is decoded yet.
+        pci.write_config(BAR0, 4, u32::MAX).unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+        // Place BAR 0 and enable memory decoding: one bind per queue.
+        pci.write_config(BAR0, 4, 0x1000_0000).unwrap();
+        pci.write_config(COMMAND, 2, 2).unwrap();
+        let bound = calls.lock().unwrap().clone();
+        assert_eq!(bound.len(), Filler::default().queue_count() as usize);
+        assert_eq!(bound[0], (0, Some(0x1000_0000 + NOTIFY)));
+        // Moving BAR 0 rebinds each queue, and clearing decoding unbinds.
+        calls.lock().unwrap().clear();
+        pci.write_config(BAR0, 4, 0x2000_0000).unwrap();
+        pci.write_config(COMMAND, 2, 0).unwrap();
+        let moved = calls.lock().unwrap().clone();
+        assert_eq!(moved[0], (0, Some(0x2000_0000 + NOTIFY)));
+        assert_eq!(
+            moved.last(),
+            Some(&(Filler::default().queue_count() as usize - 1, None))
+        );
     }
 
     #[test]

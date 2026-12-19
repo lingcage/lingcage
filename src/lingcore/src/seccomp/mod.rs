@@ -127,6 +127,11 @@ const IOCTL_REQUEST: u8 = 1;
 /// `include/uapi/linux/kvm.h`.
 const KVM_RUN: u64 = 0xae80;
 
+/// `KVM_IOEVENTFD` is `_IOW(KVMIO, 0x79, struct kvm_ioeventfd)` from
+/// `include/uapi/linux/kvm.h`. A vCPU thread binds and unbinds virtio PCI
+/// queue notifications as the guest moves BAR 0.
+const KVM_IOEVENTFD: u64 = 0x4040_ae79;
+
 /// `FIONBIO`, the request issued by `set_nonblocking` on a socket, from
 /// `include/uapi/asm-generic/ioctls.h`.
 const FIONBIO: u64 = 0x5421;
@@ -222,6 +227,7 @@ impl Thread {
                         libc::SYS_ioctl,
                         vec![
                             request(KVM_RUN)?,
+                            request(KVM_IOEVENTFD)?,
                             #[cfg(target_arch = "riscv64")]
                             request(KVM_IRQ_LINE)?,
                         ],
