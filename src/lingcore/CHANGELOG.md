@@ -167,6 +167,8 @@
 
 ### Fixed
 
+- \[[#47](https://github.com/lingcage/lingcage/pull/47)\] Count only MMIO virtio devices against
+  `VIRTIO_DEVICES`, so devices on the PCI bus no longer take MMIO interrupt lines.
 - \[[#1](https://github.com/lingcage/lingcage/pull/1)\] Fix template length of block device.
 - \[[#2](https://github.com/lingcage/lingcage/pull/2)\] Fix four reads rustc 1.98 refuses: drop
   three unused imports and take a constant chunk by `as_chunks_mut`.
