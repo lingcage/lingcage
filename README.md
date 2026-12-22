@@ -78,9 +78,9 @@ Library usage and the `lingcage` binary are described in
 
 ## Objectives
 
-Generic VMM is not a goal. Firmware boot, Windows guests, device hotplug and PCI are out of scope.
-Isolating the VMM process from the host with namespaces, cgroups and privilege dropping is the job
-of `lingcage`, not `lingcore`.
+Generic VMM is not a goal. Windows guests and device hotplug are out of scope. Isolating the VMM
+process from the host with namespaces, cgroups and privilege dropping is the job of `lingcage`, not
+`lingcore`.
 
 ## Building and testing
 
