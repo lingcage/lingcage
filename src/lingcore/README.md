@@ -178,6 +178,10 @@ of KVM: MSRs KVM serves itself and a synthetic interrupt controller on each vCPU
 hypercalls. A Linux guest given `--hyperv` loses KVM paravirtual features such as `kvm-clock`. A
 capture of such a guest restores only onto a guest with it.
 
+A guest asking for a reboot is assembled again in the same process over the same disks, and console
+input follows the new boot. A capture from `--restore` is spent once restored, so rebooting a
+restored guest needs `--kernel` or `--firmware`; without either, `lingcore` exits with code 3.
+
 `lingcore --help` lists the flags and exit codes.
 
 ## License
