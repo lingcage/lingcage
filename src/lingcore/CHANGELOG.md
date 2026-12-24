@@ -122,6 +122,8 @@
 - \[[#42](https://github.com/lingcage/lingcage/pull/42)\] Support reboot requested by the guest: the
   guest is assembled again in the same process. Exit code 3 is left for a guest restored with no
   kernel or firmware named.
+- \[[#48](https://github.com/lingcage/lingcage/pull/48)\] Bind virtio PCI queue notifications to KVM
+  ioeventfds once the driver sets `DRIVER_OK`, so queue kicks no longer exit to the VMM.
 
 ### Changed
 
@@ -164,6 +166,8 @@
 - \[[#45](https://github.com/lingcage/lingcage/pull/45)\] `seccomp::Thread::Vcpu` takes `vfio_fds`
   in place of `vfio`, limiting `pread64` and `pwrite64` on vCPU threads to the assigned VFIO
   devices, and `seccomp::Thread` is no longer `Copy`, breaking the 0.2.0 API.
+- \[[#48](https://github.com/lingcage/lingcage/pull/48)\] `Machine::new` and `Machine::cloned`
+  require `Vm::IoeventFdRegistry` to be `'static`, breaking the 0.2.0 API.
 
 ### Fixed
 

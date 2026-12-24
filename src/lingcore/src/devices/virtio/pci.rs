@@ -10,12 +10,12 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use log::warn;
+use log::{debug, warn};
 
 use crate::devices::pci::msix::Msix;
 use crate::devices::pci::{PciBar, PciConfiguration, PciDevice};
 use crate::devices::virtio::Device;
-use crate::devices::virtio::transport::{Core, QueueRegister, SlotState};
+use crate::devices::virtio::transport::{Core, QueueRegister, STATUS_DRIVER_OK, SlotState};
 use crate::devices::{Blob, Device as BusDevice, Error as BusError, Result as BusResult};
 use crate::hv::os::linux::ioeventfd::IoeventFd;
 use crate::hv::vcpu::VmExit;
@@ -131,6 +131,13 @@ fn capability(kind: u8, offset: u64, length: u64, more: &[u8]) -> Vec<u8> {
     body
 }
 
+#[cfg(test)]
+pub(crate) static TRAPPED_KICKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Binds a queue's ioeventfd to its notify address, or unbinds it with `None`.
+type NotifyBinding = Box<dyn Fn(usize, Option<u64>) -> io::Result<()> + Send>;
+
 /// PCI transport placing a virtio [`Device`] on the PCI bus.
 pub struct Transport {
     core: Core,
@@ -141,6 +148,12 @@ pub struct Transport {
     /// One ioeventfd per queue, signalled by a write to its notify
     /// register. The device thread waits on them and serves the queue.
     ioeventfds: Vec<Arc<dyn IoeventFd>>,
+    /// Bind queue `usize`'s ioeventfd to a notify address, or unbind it
+    /// with `None` when `DRIVER_OK` or BAR 0 decoding clears.
+    bind_notify: Option<NotifyBinding>,
+    /// Base of BAR 0 the queue ioeventfds are bound to while `DRIVER_OK` is
+    /// set and BAR 0 is decoded, `None` while unbound.
+    bound_bar: Option<u64>,
     device_feature_select: u32,
     driver_feature_select: u32,
     /// MSI-X vector raised when the configuration changes.
@@ -198,11 +211,68 @@ impl Transport {
             pci,
             msix,
             ioeventfds,
+            bind_notify: None,
+            bound_bar: None,
             device_feature_select: 0,
             driver_feature_select: 0,
             config_vector: NO_VECTOR,
             queue_select: 0,
             vectors: vec![NO_VECTOR; queues],
+        }
+    }
+
+    /// Bind each queue's ioeventfd to its notify register in BAR 0 once the
+    /// driver sets `DRIVER_OK` with BAR 0 decoded, and unbind it when either
+    /// clears or BAR 0 moves.
+    pub(crate) fn on_notify_bar(
+        &mut self,
+        bind: impl Fn(usize, Option<u64>) -> io::Result<()> + Send + 'static,
+    ) {
+        self.bind_notify = Some(Box::new(bind));
+    }
+
+    /// Bind the queue ioeventfds while the driver has `DRIVER_OK` set and
+    /// BAR 0 is decoded, and unbind them when either clears or BAR 0 moves.
+    /// Binding waits for `DRIVER_OK` so bus enumeration never binds or
+    /// unbinds. A refused binding leaves kicks exiting to the VMM.
+    fn rebind_notify(&mut self) {
+        let Some(bind) = &self.bind_notify else {
+            return;
+        };
+        let target = if self.core.status & STATUS_DRIVER_OK != 0 {
+            self.pci.bars().first().map(|bar| bar.address)
+        } else {
+            None
+        };
+        if target == self.bound_bar {
+            return;
+        }
+        if self.bound_bar.is_some() {
+            for queue in 0..self.ioeventfds.len() {
+                if let Err(err) = bind(queue, None) {
+                    debug!("virtio PCI queue {queue} notify unbind failed: {err}");
+                }
+            }
+            self.bound_bar = None;
+        }
+        let Some(target) = target else {
+            return;
+        };
+        let mut bound = 0;
+        for queue in 0..self.ioeventfds.len() {
+            let addr = target + NOTIFY + queue as u64 * NOTIFY_STRIDE;
+            if let Err(err) = bind(queue, Some(addr)) {
+                debug!("virtio PCI queue {queue} notify at {addr:#x} not bound in kernel: {err}");
+                break;
+            }
+            bound += 1;
+        }
+        if bound == self.ioeventfds.len() {
+            self.bound_bar = Some(target);
+        } else {
+            for queue in 0..bound {
+                let _ = bind(queue, None);
+            }
         }
     }
 
@@ -325,6 +395,7 @@ impl Transport {
             return;
         }
         self.core.set_status(u32::from(value));
+        self.rebind_notify();
     }
 
     /// Clear registers and drop the queues, with the vectors raised for
@@ -338,6 +409,7 @@ impl Transport {
         self.queue_select = 0;
         self.vectors.fill(NO_VECTOR);
         self.msix.clear_pending();
+        self.rebind_notify();
     }
 
     /// Returns the vector a driver wrote as `value`. One past the MSI-X
@@ -471,6 +543,8 @@ impl BusDevice for Transport {
             // calls serving a queue needs. The device thread serves the
             // ioeventfd.
             NOTIFY => {
+                #[cfg(test)]
+                TRAPPED_KICKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if let Some(ioeventfd) = self.ioeventfds.get((at / NOTIFY_STRIDE) as usize) {
                     ioeventfd.signal().map_err(io::Error::other)?;
                 }
@@ -525,6 +599,7 @@ impl BusDevice for Transport {
         if let Err(err) = self.wake_if_due() {
             warn!("device thread was not woken for a restore: {err}");
         }
+        self.rebind_notify();
     }
 }
 
@@ -535,6 +610,7 @@ impl PciDevice for Transport {
 
     fn write_config(&mut self, offset: u64, size: u8, value: u32) -> io::Result<()> {
         self.pci.write(offset, size, value);
+        self.rebind_notify();
         // The write may have enabled MSI-X or lifted the function mask.
         self.wake_if_due()
     }
@@ -759,6 +835,165 @@ mod tests {
         let mut bytes = [0u8; 2];
         ram.read(USED_RING + 2, &mut bytes).expect("used index");
         u16::from_le_bytes(bytes)
+    }
+
+    #[test]
+    fn test_notify_binding_follows_driver_ok_and_bar0() {
+        use std::sync::Mutex;
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        let (mut pci, fds) = transport(Filler::default());
+        pci.on_notify_bar(move |queue, addr| {
+            recorded.lock().unwrap().push((queue, addr));
+            Ok(())
+        });
+        const BAR0: u64 = 0x10;
+        const COMMAND: u64 = 4;
+        let queues = Filler::default().queue_count() as usize;
+        // Bus enumeration without DRIVER_OK binds nothing.
+        pci.write_config(BAR0, 4, u32::MAX).unwrap();
+        pci.write_config(COMMAND, 2, 2).unwrap();
+        pci.write_config(BAR0, 4, 0x1000_0000).unwrap();
+        pci.write_config(COMMAND, 2, 0).unwrap();
+        pci.write_config(COMMAND, 2, 2).unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+
+        // DRIVER_OK with BAR 0 decoded binds each queue.
+        set(
+            &mut pci,
+            COMMON + DEVICE_STATUS,
+            1,
+            u64::from(STATUS_DRIVER_OK),
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            (0..queues)
+                .map(|q| (q, Some(0x1000_0000 + NOTIFY + q as u64 * NOTIFY_STRIDE)))
+                .collect::<Vec<_>>()
+        );
+
+        // Turning decoding off unbinds every queue so the address is free.
+        calls.lock().unwrap().clear();
+        pci.write_config(COMMAND, 2, 0).unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            (0..queues).map(|q| (q, None)).collect::<Vec<_>>()
+        );
+        pci.write_config(COMMAND, 2, 2).unwrap();
+        assert_eq!(calls.lock().unwrap().len(), queues * 2);
+
+        // Moving BAR 0 unbinds the old address before binding the new one.
+        calls.lock().unwrap().clear();
+        pci.write_config(BAR0, 4, 0x2000_0000).unwrap();
+        let moved = calls.lock().unwrap().clone();
+        assert_eq!(moved.len(), queues * 2);
+        assert_eq!(moved[0], (0, None));
+        assert_eq!(moved[queues], (0, Some(0x2000_0000 + NOTIFY)));
+
+        // A restore with DRIVER_OK set binds the captured BAR without a write.
+        pci.write_config(BAR0, 4, 0x3000_0000).unwrap();
+        let blob = pci.capture().unwrap().unwrap();
+        let recorded = Arc::clone(&calls);
+        calls.lock().unwrap().clear();
+        let (mut clone, _fds2) = transport(Filler::default());
+        clone.on_notify_bar(move |queue, addr| {
+            recorded.lock().unwrap().push((queue, addr));
+            Ok(())
+        });
+        clone.restore(&blob).unwrap();
+        clone.restored();
+        let restored = calls.lock().unwrap().clone();
+        assert_eq!(restored.len(), queues);
+        assert_eq!(restored[0], (0, Some(0x3000_0000 + NOTIFY)));
+
+        // Resetting the device (status 0) unbinds the queues again.
+        calls.lock().unwrap().clear();
+        set(&mut pci, COMMON + DEVICE_STATUS, 1, 0);
+        assert_eq!(calls.lock().unwrap().len(), queues);
+        assert_eq!(calls.lock().unwrap()[0], (0, None));
+
+        set(&mut pci, NOTIFY, 2, 0);
+        assert_eq!(fds[0].0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_second_device_binds_address_released_by_first() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::Mutex;
+
+        struct MockKvm {
+            held: BTreeSet<u64>,
+            bound: BTreeMap<usize, u64>,
+        }
+        let kvm = Arc::new(Mutex::new(MockKvm {
+            held: BTreeSet::new(),
+            bound: BTreeMap::new(),
+        }));
+        let bind_for = |id: usize, kvm: Arc<Mutex<MockKvm>>| {
+            move |queue: usize, addr: Option<u64>| {
+                let mut kvm = kvm.lock().unwrap();
+                let key = id * 64 + queue;
+                match addr {
+                    Some(addr) => {
+                        if !kvm.held.insert(addr) {
+                            return Err(io::Error::from_raw_os_error(libc::EEXIST));
+                        }
+                        kvm.bound.insert(key, addr);
+                    }
+                    None => {
+                        if let Some(old) = kvm.bound.remove(&key) {
+                            kvm.held.remove(&old);
+                        }
+                    }
+                }
+                Ok(())
+            }
+        };
+        let (mut first, _) = transport(Filler::default());
+        let (mut second, _) = transport(Filler::default());
+        first.on_notify_bar(bind_for(0, Arc::clone(&kvm)));
+        second.on_notify_bar(bind_for(1, Arc::clone(&kvm)));
+        for pci in [&mut first, &mut second] {
+            pci.write_config(0x10, 4, 0x1000_0000).unwrap();
+            pci.write_config(4, 2, 2).unwrap();
+        }
+        set(
+            &mut first,
+            COMMON + DEVICE_STATUS,
+            1,
+            u64::from(STATUS_DRIVER_OK),
+        );
+        assert!(!kvm.lock().unwrap().held.is_empty());
+        // Second device cannot bind while the first still holds the address.
+        set(
+            &mut second,
+            COMMON + DEVICE_STATUS,
+            1,
+            u64::from(STATUS_DRIVER_OK),
+        );
+        // First device gives up the address when decoding stops.
+        first.write_config(4, 2, 0).unwrap();
+        assert!(kvm.lock().unwrap().held.is_empty());
+        // Second device now takes the same address and binds without conflict.
+        second.rebind_notify();
+        assert!(!kvm.lock().unwrap().held.is_empty());
+    }
+
+    #[test]
+    fn test_overlapping_bar_binding_failure_is_not_fatal() {
+        let (mut pci, fds) = transport(Filler::default());
+        pci.on_notify_bar(|_, _| Err(io::Error::from_raw_os_error(libc::EEXIST)));
+        pci.write_config(0x10, 4, 0x1000_0000).unwrap();
+        pci.write_config(4, 2, 2).unwrap();
+        set(
+            &mut pci,
+            COMMON + DEVICE_STATUS,
+            1,
+            u64::from(STATUS_DRIVER_OK),
+        );
+        set(&mut pci, NOTIFY, 2, 0);
+        assert_eq!(fds[0].0.load(Ordering::SeqCst), 1);
     }
 
     #[test]
