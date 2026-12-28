@@ -4,7 +4,7 @@
 
 ### Added
 
-- \[[#4](https://github.com/lingcage/lingcage/pull/4)\] Add read-only disks: take `:ro` on `--disk`,
+- \[[#4](https://github.com/lingcage/lingcage/pull/4)\] Add read-only disks: take `,ro` on `--disk`,
   open the file read-only and offer `VIRTIO_BLK_F_RO`.
 - \[[#5](https://github.com/lingcage/lingcage/pull/5)\] Add configuration change interrupt: a
   restore which finds a device's configuration moved raises `VIRTIO_MMIO_INT_CONFIG`.
@@ -90,7 +90,7 @@
   an x86_64 guest, and RAM above it is refused. `machine::Error` takes `PhysicalAddressWidth`.
 - \[[#37](https://github.com/lingcage/lingcage/pull/37)\] Add multiple BARs per PCI device:
   `PciDevice::bars` names each memory or port BAR a function decodes in place of `PciDevice::bar`,
-  and `read_bar` and `write_bar` take the BAR index, breaking the 0.2.0 API.
+  and `read_bar` and `write_bar` take the BAR index.
 - \[[#38](https://github.com/lingcage/lingcage/pull/38)\] Add VFIO device:
   `devices::pci::vfio::VfioPci` puts a host PCI function bound to vfio-pci on a PCI bus, with its
   configuration space, BARs and MSI-X interrupts, and `DmaDomain` maps guest RAM once for the DMA of
@@ -128,10 +128,12 @@
 - \[[#2](https://github.com/lingcage/lingcage/pull/2)\] Pin rust toolchain version to 1.98.1
   explicitly.
 - \[[#4](https://github.com/lingcage/lingcage/pull/4)\] `Config::disks` takes `Disk` in place of
-  `PathBuf`, breaking the 0.2.0 API.
+  `PathBuf`, and `devices::virtio::block::Block::new` takes a `writable` flag, breaking the 0.2.0
+  API. Use `Disk::writable` or `Disk::read_only`.
 - \[[#9](https://github.com/lingcage/lingcage/pull/9)\] Drop kernel requirement under `--restore`: a
   clone takes its kernel from the RAM image.
-- \[[#14](https://github.com/lingcage/lingcage/pull/14)\] `--disk` takes `,ro` in place of `:ro`.
+- \[[#14](https://github.com/lingcage/lingcage/pull/14)\] Use `--disk FILE,ro` for a read-only disk.
+  Directory shares keep `--share TAG=DIR:ro`.
 - \[[#18](https://github.com/lingcage/lingcage/pull/18)\] `Thread::Device` takes `user_net` and `fs`
   in place of `Thread::Stack` and `Thread::Sharing`, breaking the 0.2.0 API.
 - \[[#20](https://github.com/lingcage/lingcage/pull/20)\] `control::Orders` takes `descriptor` and
@@ -154,16 +156,17 @@
   take `transport`, a `Transport` choosing `Auto`, `Mmio` or `Pci`, breaking the 0.2.0 API.
 - \[[#38](https://github.com/lingcage/lingcage/pull/38)\] `MsiSender::IrqFd` is `'static`, breaking
   the 0.2.0 API.
-- \[[#38](https://github.com/lingcage/lingcage/pull/38)\] `Thread::Vcpu` takes `vfio`, breaking the
-  0.2.0 API.
+- \[[#38](https://github.com/lingcage/lingcage/pull/38)\] `seccomp::Thread::Vcpu` is a struct
+  variant taking `vfio_fds` in place of the 0.2.0 unit variant, breaking the 0.2.0 API. Pass an
+  empty vector for a guest without assigned devices.
 - \[[#39](https://github.com/lingcage/lingcage/pull/39)\] `Vm::Memory` is `'static`, breaking the
   0.2.0 API.
 - \[[#44](https://github.com/lingcage/lingcage/pull/44)\] `machine::Error::Vfio` takes the sysfs
   path of the function that could not be added, and DMA domain setup failures report
-  `machine::Error::VfioDma`, breaking the 0.2.0 API.
-- \[[#45](https://github.com/lingcage/lingcage/pull/45)\] `seccomp::Thread::Vcpu` takes `vfio_fds`
-  in place of `vfio`, limiting `pread64` and `pwrite64` on vCPU threads to the assigned VFIO
-  devices, and `seccomp::Thread` is no longer `Copy`, breaking the 0.2.0 API.
+  `machine::Error::VfioDma`.
+- \[[#45](https://github.com/lingcage/lingcage/pull/45)\] Limit `pread64` and `pwrite64` on vCPU
+  threads to the assigned VFIO devices. `seccomp::Thread` is no longer `Copy`, breaking the 0.2.0
+  API.
 
 ### Fixed
 
