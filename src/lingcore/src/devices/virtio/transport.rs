@@ -12,6 +12,8 @@ use crate::devices::virtio::queue::Queue;
 use crate::devices::{Error as BusError, Result as BusResult};
 use crate::mem::GuestRam;
 
+/// Status bit `DRIVER_OK`, driver finished setting the device up.
+pub(in crate::devices::virtio) const STATUS_DRIVER_OK: u32 = 0x04;
 /// Status bit `FEATURES_OK`, driver accepted the features.
 pub(in crate::devices::virtio) const STATUS_FEATURES_OK: u32 = 0x08;
 /// Status bit `DEVICE_NEEDS_RESET`, device hit an error which it can not
