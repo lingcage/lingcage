@@ -201,6 +201,15 @@ impl KvmAia {
         )
     }
 
+    /// Pulse `source` of `vm` high and low through `KVM_IRQ_LINE`, the
+    /// way a wired interrupt reaches the APLIC.
+    fn pulse(vm: &VmFd, source: u32) -> Result<()> {
+        vm.set_irq_line(source, true)
+            .map_err(kvm_err("KVM_IRQ_LINE"))?;
+        vm.set_irq_line(source, false)
+            .map_err(kvm_err("KVM_IRQ_LINE"))
+    }
+
     /// Returns the number of 32-bit words a source bitmap takes, source 0
     /// included.
     fn words(&self) -> u64 {
@@ -257,7 +266,7 @@ impl KvmAia {
     /// Restore `blob` into the controller. Blob of another backend, arch or
     /// layout version is refused. `domaincfg` is written last, so that a
     /// source restored as pending and enabled is only delivered once.
-    pub(in crate::hv::backend::kvm) fn restore(&self, blob: &StateBlob) -> Result<()> {
+    pub(in crate::hv::backend::kvm) fn restore(&self, vm: &VmFd, blob: &StateBlob) -> Result<()> {
         if blob.backend != Backend::Kvm || blob.arch != Arch::Riscv64 {
             return Err(Error::Restore { part: "controller" });
         }
@@ -289,6 +298,21 @@ impl KvmAia {
         for (word, &bits) in state.aplic.pending.iter().take(words).enumerate() {
             self.aplic_write(SETIP_BASE + word as u64 * 4, bits)?;
         }
+        // KVM ignores `SETIP` for a level high source whose input line is
+        // low, which is how a `KVM_IRQ_LINE` pulse leaves it. Pulse the
+        // pending sources through `KVM_IRQ_LINE` as well, while delivery is
+        // still off, so KVM latches the pending bit and the line returns low.
+        for source in 1..=self.sources {
+            let index = source as usize;
+            let set = state
+                .aplic
+                .pending
+                .get(index / 32)
+                .is_some_and(|bits| bits & (1 << (index % 32)) != 0);
+            if set {
+                Self::pulse(vm, source)?;
+            }
+        }
 
         let files = self.files() as usize;
         for (hart, file) in (0..self.harts).zip(&state.imsics) {
@@ -310,6 +334,7 @@ mod tests {
     use crate::hv::arch::Aia;
     use crate::hv::backend::kvm::hypervisor::KvmHv;
     use crate::hv::hypervisor::Hypervisor;
+    use crate::hv::irq::IrqSender;
     use crate::hv::vm::Vm;
     use crate::hv::{Arch, Backend, Error};
 
@@ -400,6 +425,99 @@ mod tests {
         assert!(
             vm.set_irqchip_state(&newer).is_err(),
             "unknown layout version accepted"
+        );
+    }
+
+    #[test]
+    fn test_irqchip_restore_pending_level_high() {
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let source_vm = hv.create_vm().expect("source guest");
+        let _source_cpu = source_vm.create_vcpu(0).expect("source vcpu 0");
+        source_vm
+            .enable_in_kernel_irqchip(&AIA)
+            .expect("in-kernel irqchip");
+
+        let blob = source_vm.get_irqchip_state().expect("capture");
+        let mut text: serde_json::Value =
+            serde_json::from_slice(&blob.data).expect("decode the blob as JSON");
+        // Source 3 is level high, source 4 is rising edge. Both target
+        // hart 0, identities 5 and 6, and stay masked in the APLIC while
+        // their lines are pulsed.
+        text["aplic"]["sourcecfg"][2] = serde_json::Value::from(6);
+        text["aplic"]["sourcecfg"][3] = serde_json::Value::from(4);
+        text["aplic"]["target"][2] = serde_json::Value::from(5);
+        text["aplic"]["target"][3] = serde_json::Value::from(6);
+        text["aplic"]["domaincfg"] = serde_json::Value::from(1u32 << 8);
+        text["imsics"][0]["eidelivery"] = serde_json::Value::from(1);
+        text["imsics"][0]["enabled"][0] = serde_json::Value::from((1u64 << 5) | (1 << 6));
+        let mut configured = blob.clone();
+        configured.data = serde_json::to_vec(&text).expect("re-encode");
+        source_vm.set_irqchip_state(&configured).expect("configure");
+
+        for pin in [3, 4] {
+            source_vm
+                .create_irq_sender(pin)
+                .expect("sender")
+                .send()
+                .expect("pulse");
+        }
+        let pending = source_vm.get_irqchip_state().expect("capture pending");
+        let text: serde_json::Value =
+            serde_json::from_slice(&pending.data).expect("decode the blob as JSON");
+        let sources = (1u64 << 3) | (1 << 4);
+        assert_eq!(text["aplic"]["pending"][0].as_u64(), Some(sources));
+
+        let restored_vm = hv.create_vm().expect("restored guest");
+        let _cpu = restored_vm.create_vcpu(0).expect("restored vcpu 0");
+        restored_vm
+            .enable_in_kernel_irqchip(&AIA)
+            .expect("in-kernel irqchip");
+        restored_vm.set_irqchip_state(&pending).expect("restore");
+
+        let after = restored_vm.get_irqchip_state().expect("capture restored");
+        let text: serde_json::Value =
+            serde_json::from_slice(&after.data).expect("decode the blob as JSON");
+        assert_eq!(
+            text["aplic"]["pending"][0].as_u64(),
+            Some(sources),
+            "pending bits lost on restore"
+        );
+
+        // With both sources enabled, enabling delivery at the end of the
+        // restore forwards each pending interrupt to its IMSIC identity
+        // once and clears the APLIC pending bits.
+        let mut text: serde_json::Value =
+            serde_json::from_slice(&pending.data).expect("decode the blob as JSON");
+        text["aplic"]["enabled"][0] = serde_json::Value::from(sources);
+        text["aplic"]["domaincfg"] = serde_json::Value::from(0);
+        let mut unmasked = pending.clone();
+        unmasked.data = serde_json::to_vec(&text).expect("re-encode");
+        restored_vm
+            .set_irqchip_state(&unmasked)
+            .expect("restore unmasked");
+        let held = restored_vm.get_irqchip_state().expect("capture held");
+        let mut text: serde_json::Value =
+            serde_json::from_slice(&held.data).expect("decode the blob as JSON");
+        assert_eq!(
+            text["aplic"]["pending"][0].as_u64(),
+            Some(sources),
+            "pending bits lost with sources enabled and delivery off"
+        );
+
+        text["aplic"]["domaincfg"] = serde_json::Value::from(1u32 << 8);
+        unmasked.data = serde_json::to_vec(&text).expect("re-encode");
+        restored_vm
+            .set_irqchip_state(&unmasked)
+            .expect("restore with delivery on");
+
+        let delivered = restored_vm.get_irqchip_state().expect("capture delivered");
+        let text: serde_json::Value =
+            serde_json::from_slice(&delivered.data).expect("decode the blob as JSON");
+        assert_eq!(text["aplic"]["pending"][0].as_u64(), Some(0));
+        assert_eq!(
+            text["imsics"][0]["pending"][0].as_u64(),
+            Some((1 << 5) | (1 << 6)),
+            "restored sources not delivered to the IMSIC"
         );
     }
 }

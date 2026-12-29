@@ -11,6 +11,12 @@
   `IA32_FEATURE_CONTROL` on Intel hosts, offer enlightened VMCS leaves under `--hyperv`, and name
   unused legacy PM1a ports in the hardware-reduced FADT of a firmware guest with `--hyperv`.
 
+### Fixed
+
+- \[[#54](https://github.com/lingcage/lingcage/pull/54)\] Fix restore of pending level-high APLIC
+  interrupts on riscv64: pulse restored pending sources through `KVM_IRQ_LINE` while delivery is
+  disabled, so KVM latches them.
+
 ## 0.3.0
 
 ### Added
