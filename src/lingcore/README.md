@@ -175,8 +175,10 @@ $ lingcore --firmware CLOUDHV.fd --disk disk.raw --vcpus 4 --memory 8G \
 
 `--hyperv` offers the guest a subset of the Hyper-V interface the host supports in place of the one
 of KVM: MSRs KVM serves itself and a synthetic interrupt controller on each vCPU, without
-hypercalls. A Linux guest given `--hyperv` loses KVM paravirtual features such as `kvm-clock`. A
-capture of such a guest restores only onto a guest with it.
+hypercalls. On an Intel host with nested VMX it also locks `IA32_FEATURE_CONTROL` with VMX enabled
+and offers enlightened VMCS, and a firmware guest with `--hyperv` names unused legacy PM1a ports in
+its FADT for nested Hyper-V boot loaders. A Linux guest given `--hyperv` loses KVM paravirtual
+features such as `kvm-clock`. A capture of such a guest restores only onto a guest with it.
 
 A guest asking for a reboot is assembled again in the same process over the same disks, and console
 input follows the new boot. A capture from `--restore` is spent once restored, so rebooting a

@@ -47,8 +47,25 @@ pub(in crate::machine::x86_64) fn limit_phys_bits(
     Ok(bits)
 }
 
+/// Leaf 0, vendor name in EBX, EDX and ECX.
+const VENDOR: u32 = 0x0;
+
+/// `"GenuineIntel"` as leaf 0 EBX, EDX and ECX.
+const INTEL_EBX: u32 = 0x756e_6547;
+const INTEL_EDX: u32 = 0x4965_6e69;
+const INTEL_ECX: u32 = 0x6c65_746e;
+
 /// Leaf 1, EBX bits 31:24 hold the initial APIC ID.
 const FEATURES: u32 = 0x1;
+
+/// Leaf 1 ECX bit 5, Intel VMX.
+const VMX: u32 = 1 << 5;
+
+/// `IA32_FEATURE_CONTROL`, which KVM resets to zero. Windows requires its
+/// lock and VMX-outside-SMX bits before it loads Hyper-V in a nested guest.
+pub(in crate::machine::x86_64) const IA32_FEATURE_CONTROL: u32 = 0x3a;
+const FEATURE_CONTROL_LOCKED: u64 = 1 << 0;
+const FEATURE_CONTROL_VMX_OUTSIDE_SMX: u64 = 1 << 2;
 
 /// Leaf 0xB, extended topology, EDX holds the x2APIC ID.
 const TOPOLOGY: u32 = 0xb;
@@ -87,11 +104,11 @@ const HYPERV_FEATURES: u32 = 0x4000_0003;
 /// recommended to use.
 const HYPERV_RECOMMENDATIONS: u32 = 0x4000_0004;
 
-/// Leaf of nested virtualization features, clear since enlightened VMCS
-/// is not recommended.
+/// Leaf of nested virtualization features, offered once enlightened VMCS
+/// is enabled on the vCPU and clear otherwise.
 const HYPERV_NESTED: u32 = 0x4000_000a;
 
-// Bits of the two leaves by their names in `include/hyperv/hvgdk_mini.h`.
+// Bits of the leaves by their names in `include/hyperv/hvgdk_mini.h`.
 const HV_MSR_VP_RUNTIME_AVAILABLE: u32 = 1 << 0;
 const HV_MSR_TIME_REF_COUNT_AVAILABLE: u32 = 1 << 1;
 const HV_MSR_SYNIC_AVAILABLE: u32 = 1 << 2;
@@ -100,6 +117,8 @@ const HV_MSR_APIC_ACCESS_AVAILABLE: u32 = 1 << 4;
 const HV_MSR_HYPERCALL_AVAILABLE: u32 = 1 << 5;
 const HV_MSR_VP_INDEX_AVAILABLE: u32 = 1 << 6;
 const HV_MSR_REFERENCE_TSC_AVAILABLE: u32 = 1 << 9;
+const HV_ACCESS_REENLIGHTENMENT: u32 = 1 << 13;
+const HV_ACCESS_TSC_INVARIANT: u32 = 1 << 15;
 const HV_X64_HYPERCALL_XMM_INPUT_AVAILABLE: u32 = 1 << 4;
 const HV_FEATURE_EXT_GVA_RANGES_FLUSH: u32 = 1 << 14;
 const HV_X64_REMOTE_TLB_FLUSH_RECOMMENDED: u32 = 1 << 2;
@@ -107,10 +126,16 @@ const HV_X64_APIC_ACCESS_RECOMMENDED: u32 = 1 << 3;
 const HV_X64_RELAXED_TIMING_RECOMMENDED: u32 = 1 << 5;
 const HV_DEPRECATING_AEOI_RECOMMENDED: u32 = 1 << 9;
 const HV_X64_CLUSTER_IPI_RECOMMENDED: u32 = 1 << 10;
+const HV_X64_ENLIGHTENED_VMCS_RECOMMENDED: u32 = 1 << 14;
+const HV_X64_NESTED_MSR_BITMAP: u32 = 1 << 19;
+const HV_X64_NESTED_EVMCS1_PERF_GLOBAL_CTRL: u32 = 1 << 0;
 
 /// MSRs offered to a guest, EAX of `HYPERV_CPUID_FEATURES`. KVM serves
 /// each of them by itself. The reset and crash MSRs end in an exit this
-/// machine does not handle, so they are left out.
+/// machine does not handle, so they are left out. Reenlightenment and
+/// invariant TSC MSRs are offered since a Windows guest writes them
+/// while loading its own hypervisor, and `KVM_CAP_HYPERV_ENFORCE_CPUID`
+/// faults the write when the bit is clear.
 const OFFERED_MSRS: u32 = HV_MSR_VP_RUNTIME_AVAILABLE
     | HV_MSR_TIME_REF_COUNT_AVAILABLE
     | HV_MSR_SYNIC_AVAILABLE
@@ -118,7 +143,9 @@ const OFFERED_MSRS: u32 = HV_MSR_VP_RUNTIME_AVAILABLE
     | HV_MSR_APIC_ACCESS_AVAILABLE
     | HV_MSR_HYPERCALL_AVAILABLE
     | HV_MSR_VP_INDEX_AVAILABLE
-    | HV_MSR_REFERENCE_TSC_AVAILABLE;
+    | HV_MSR_REFERENCE_TSC_AVAILABLE
+    | HV_ACCESS_REENLIGHTENMENT
+    | HV_ACCESS_TSC_INVARIANT;
 
 /// Features offered to a guest, EDX of `HYPERV_CPUID_FEATURES`.
 const OFFERED_FEATURES: u32 =
@@ -130,6 +157,40 @@ const RECOMMENDED: u32 = HV_X64_REMOTE_TLB_FLUSH_RECOMMENDED
     | HV_X64_RELAXED_TIMING_RECOMMENDED
     | HV_DEPRECATING_AEOI_RECOMMENDED
     | HV_X64_CLUSTER_IPI_RECOMMENDED;
+
+/// Nested features offered with enlightened VMCS, EAX and EBX of
+/// `HYPERV_NESTED`. `HV_X64_NESTED_DIRECT_FLUSH` is left out unless the
+/// vCPU also enables `KVM_CAP_HYPERV_DIRECT_TLBFLUSH`.
+const OFFERED_NESTED_EAX: u32 = HV_X64_NESTED_MSR_BITMAP;
+const OFFERED_NESTED_EBX: u32 = HV_X64_NESTED_EVMCS1_PERF_GLOBAL_CTRL;
+
+/// Returns the `IA32_FEATURE_CONTROL` value for an Intel host. KVM leaves
+/// the MSR unlocked and disabled; Hyper-V's nested loader expects it
+/// locked, with VMX outside SMX enabled when CPUID offers VMX. AMD uses
+/// SVM and has no such MSR.
+pub(in crate::machine::x86_64) fn feature_control(host: &[CpuidEntry]) -> Option<u64> {
+    let vendor = host.iter().find(|leaf| leaf.function == VENDOR)?;
+    if (vendor.ebx, vendor.edx, vendor.ecx) != (INTEL_EBX, INTEL_EDX, INTEL_ECX) {
+        return None;
+    }
+    let vmx = host
+        .iter()
+        .find(|leaf| leaf.function == FEATURES)
+        .is_some_and(|leaf| leaf.ecx & VMX != 0);
+    Some(
+        FEATURE_CONTROL_LOCKED
+            | if vmx {
+                FEATURE_CONTROL_VMX_OUTSIDE_SMX
+            } else {
+                0
+            },
+    )
+}
+
+/// Returns whether an Intel host offers VMX to nested guests.
+pub(in crate::machine::x86_64) fn intel_vmx(host: &[CpuidEntry]) -> bool {
+    feature_control(host).is_some_and(|value| value & FEATURE_CONTROL_VMX_OUTSIDE_SMX != 0)
+}
 
 /// Returns leaves of `host` with the APIC ID fields set to `index`, the
 /// low byte in leaf 1 and the full value in leaves 0xB, 0x1F and
@@ -156,8 +217,13 @@ pub fn for_vcpu(host: &[CpuidEntry], index: u16) -> Vec<CpuidEntry> {
 
 /// Returns `leaves` of a vCPU with a subset of the Hyper-V leaves `host`
 /// reports in place of KVM leaves, so a Linux guest loses `kvm-clock`
-/// and other KVM features.
-pub fn with_hyperv(leaves: Vec<CpuidEntry>, host: &[CpuidEntry]) -> Vec<CpuidEntry> {
+/// and other KVM features. `evmcs` carries the `(min, max)` enlightened
+/// VMCS version range once enabled on the vCPU.
+pub fn with_hyperv(
+    leaves: Vec<CpuidEntry>,
+    host: &[CpuidEntry],
+    evmcs: Option<(u8, u8)>,
+) -> Vec<CpuidEntry> {
     let mut leaves: Vec<CpuidEntry> = leaves
         .into_iter()
         .filter(|leaf| !(HYPERVISOR..=HYPERVISOR_LAST).contains(&leaf.function))
@@ -177,13 +243,28 @@ pub fn with_hyperv(leaves: Vec<CpuidEntry>, host: &[CpuidEntry]) -> Vec<CpuidEnt
                 leaf.ebx = 0;
                 leaf.edx &= OFFERED_FEATURES;
             }
-            HYPERV_RECOMMENDATIONS => leaf.eax &= RECOMMENDED,
-            HYPERV_NESTED => {
-                leaf.eax = 0;
-                leaf.ebx = 0;
-                leaf.ecx = 0;
-                leaf.edx = 0;
+            HYPERV_RECOMMENDATIONS => {
+                let mut mask = RECOMMENDED;
+                if evmcs.is_some() {
+                    mask |= HV_X64_ENLIGHTENED_VMCS_RECOMMENDED;
+                }
+                leaf.eax &= mask;
             }
+            HYPERV_NESTED => match evmcs {
+                Some((min, max)) => {
+                    leaf.eax =
+                        (leaf.eax & OFFERED_NESTED_EAX) | u32::from(min) | (u32::from(max) << 8);
+                    leaf.ebx &= OFFERED_NESTED_EBX;
+                    leaf.ecx = 0;
+                    leaf.edx = 0;
+                }
+                None => {
+                    leaf.eax = 0;
+                    leaf.ebx = 0;
+                    leaf.ecx = 0;
+                    leaf.edx = 0;
+                }
+            },
             _ => {}
         }
         leaves.push(leaf);
@@ -217,6 +298,7 @@ mod tests {
                 full(HYPERV_NESTED),
                 full(DEBUGGER),
             ],
+            None,
         );
         let at = |function| {
             leaves
@@ -237,6 +319,44 @@ mod tests {
             (nested.eax, nested.ebx, nested.ecx, nested.edx),
             (0, 0, 0, 0)
         );
+    }
+
+    #[test]
+    fn test_hyperv_leaves_offer_enlightened_vmcs() {
+        const HV_X64_NESTED_DIRECT_FLUSH: u32 = 1 << 17;
+        let full = |function| CpuidEntry {
+            function,
+            eax: u32::MAX,
+            ebx: u32::MAX,
+            ecx: u32::MAX,
+            edx: u32::MAX,
+            ..Default::default()
+        };
+        let leaves = with_hyperv(
+            Vec::new(),
+            &[
+                full(HYPERVISOR),
+                full(HYPERV_RECOMMENDATIONS),
+                full(HYPERV_NESTED),
+            ],
+            Some((1, 1)),
+        );
+        let at = |function| {
+            leaves
+                .iter()
+                .find(|leaf| leaf.function == function)
+                .copied()
+                .unwrap()
+        };
+        assert_eq!(
+            at(HYPERV_RECOMMENDATIONS).eax,
+            RECOMMENDED | HV_X64_ENLIGHTENED_VMCS_RECOMMENDED
+        );
+        let nested = at(HYPERV_NESTED);
+        assert_eq!(nested.eax & HV_X64_NESTED_DIRECT_FLUSH, 0);
+        assert_eq!(nested.eax, OFFERED_NESTED_EAX | 0x0101);
+        assert_eq!(nested.ebx, OFFERED_NESTED_EBX);
+        assert_eq!((nested.ecx, nested.edx), (0, 0));
     }
 
     #[test]
@@ -295,6 +415,64 @@ mod tests {
                 ..Default::default()
             },
         ]
+    }
+
+    #[test]
+    fn test_feature_control_enables_intel_vmx() {
+        let mut leaves = host();
+        leaves.push(CpuidEntry {
+            function: VENDOR,
+            ebx: INTEL_EBX,
+            edx: INTEL_EDX,
+            ecx: INTEL_ECX,
+            ..Default::default()
+        });
+        leaves
+            .iter_mut()
+            .find(|leaf| leaf.function == FEATURES)
+            .expect("features")
+            .ecx |= VMX;
+
+        assert_eq!(
+            feature_control(&leaves),
+            Some(FEATURE_CONTROL_LOCKED | FEATURE_CONTROL_VMX_OUTSIDE_SMX)
+        );
+        assert!(intel_vmx(&leaves));
+    }
+
+    #[test]
+    fn test_feature_control_only_locks_without_vmx() {
+        let mut leaves = host();
+        leaves.push(CpuidEntry {
+            function: VENDOR,
+            ebx: INTEL_EBX,
+            edx: INTEL_EDX,
+            ecx: INTEL_ECX,
+            ..Default::default()
+        });
+        leaves
+            .iter_mut()
+            .find(|leaf| leaf.function == FEATURES)
+            .expect("features")
+            .ecx &= !VMX;
+
+        assert_eq!(feature_control(&leaves), Some(FEATURE_CONTROL_LOCKED));
+        assert!(!intel_vmx(&leaves));
+    }
+
+    #[test]
+    fn test_feature_control_not_set_on_amd() {
+        let mut leaves = host();
+        leaves.push(CpuidEntry {
+            function: VENDOR,
+            ebx: u32::from_le_bytes(*b"Auth"),
+            edx: u32::from_le_bytes(*b"enti"),
+            ecx: u32::from_le_bytes(*b"cAMD"),
+            ..Default::default()
+        });
+
+        assert_eq!(feature_control(&leaves), None);
+        assert!(!intel_vmx(&leaves));
     }
 
     #[test]
@@ -429,7 +607,7 @@ mod tests {
             eax: 0x0100_7afb,
             ..Default::default()
         });
-        let leaves = with_hyperv(for_vcpu(&host, 0), &hyperv_host());
+        let leaves = with_hyperv(for_vcpu(&host, 0), &hyperv_host(), None);
 
         let first: Vec<&CpuidEntry> = leaves
             .iter()
@@ -449,7 +627,7 @@ mod tests {
 
     #[test]
     fn test_hyperv_bits_held_by_host_and_list() {
-        let leaves = with_hyperv(Vec::new(), &hyperv_host());
+        let leaves = with_hyperv(Vec::new(), &hyperv_host(), None);
         let features = leaves
             .iter()
             .find(|leaf| leaf.function == HYPERV_FEATURES)
@@ -468,6 +646,20 @@ mod tests {
     }
 
     #[test]
+    fn test_hyperv_offers_msrs_written_by_hvloader() {
+        // Windows writes `HV_X64_MSR_REENLIGHTENMENT_CONTROL` (0x40000106)
+        // and `HV_X64_MSR_TSC_INVARIANT_CONTROL` (0x40000118) before its
+        // hypervisor starts, and a host enforcing the leaves faults them.
+        let leaves = with_hyperv(Vec::new(), &hyperv_host(), None);
+        let features = leaves
+            .iter()
+            .find(|leaf| leaf.function == HYPERV_FEATURES)
+            .expect("leaf");
+        let needed = HV_ACCESS_REENLIGHTENMENT | HV_ACCESS_TSC_INVARIANT;
+        assert_eq!(features.eax & needed, needed);
+    }
+
+    #[test]
     fn test_hyperv_bit_missing_on_host_dropped() {
         // A host without the hypercall to flush the TLB of other vCPUs.
         let mut host = hyperv_host();
@@ -476,7 +668,7 @@ mod tests {
                 leaf.eax &= !HV_X64_REMOTE_TLB_FLUSH_RECOMMENDED;
             }
         }
-        let leaves = with_hyperv(Vec::new(), &host);
+        let leaves = with_hyperv(Vec::new(), &host, None);
         let info = leaves
             .iter()
             .find(|leaf| leaf.function == HYPERV_RECOMMENDATIONS)
