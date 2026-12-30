@@ -251,6 +251,8 @@ pub(in crate::machine) fn create_vcpus<H: Hypervisor>(
             return Err(Error::PhysicalAddressWidth("RAM above the width"));
         }
     }
+    let feature_control = cpuid::feature_control(&host);
+    let intel_vmx = cpuid::intel_vmx(&host);
     let hyperv = match config.hyperv {
         true => Some(hv.supported_hyperv_cpuid()?),
         false => None,
@@ -258,11 +260,19 @@ pub(in crate::machine) fn create_vcpus<H: Hypervisor>(
     let mut vcpus = Vec::with_capacity(usize::from(config.vcpus));
     for index in 0..config.vcpus {
         let mut vcpu = vm.create_vcpu(index)?;
+        let evmcs = if hyperv.is_some() && intel_vmx {
+            vcpu.enable_hyperv_enlightened_vmcs()?
+        } else {
+            None
+        };
         let mut leaves = cpuid::for_vcpu(&host, index);
         if let Some(hyperv) = &hyperv {
-            leaves = cpuid::with_hyperv(leaves, hyperv);
+            leaves = cpuid::with_hyperv(leaves, hyperv, evmcs);
         }
         vcpu.set_cpuid(&leaves)?;
+        if let Some(value) = feature_control {
+            vcpu.set_msrs(&[(cpuid::IA32_FEATURE_CONTROL, value)])?;
+        }
         if hyperv.is_some() {
             vcpu.enable_hyperv_synic()?;
         }
@@ -344,6 +354,7 @@ pub(in crate::machine) fn enter<V: Vcpu>(
                 .pm_timer
                 .placed(&config.payload)
                 .then_some(PM_TIMER_AT),
+            legacy_pm1: config.hyperv && matches!(config.payload, Payload::Firmware { .. }),
             reset_port: I8042_COMMAND,
             reset_value: I8042_RESET,
             console: acpi::Named {
@@ -910,6 +921,59 @@ mod tests {
             assert_eq!(exit, VmExit::Shutdown);
             assert!(console.is_empty(), "unoffered reset MSR faulted in guest");
         }
+    }
+
+    #[cfg(all(feature = "kvm", target_os = "linux"))]
+    #[test]
+    fn test_hyperv_enlightened_vmcs_offered_to_intel_guest() {
+        use crate::hv::backend::kvm::hypervisor::KvmHv;
+
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let host = hv.supported_cpuid().expect("supported cpuid");
+        if !cpuid::intel_vmx(&host) {
+            return;
+        }
+        let kvm = kvm_ioctls::Kvm::new().unwrap();
+        if kvm.check_extension_raw(u64::from(kvm_bindings::KVM_CAP_HYPERV_ENLIGHTENED_VMCS)) <= 0 {
+            return;
+        }
+
+        // Guest sends:
+        // - low byte of `IA32_FEATURE_CONTROL` (0x3a)
+        // - bit 14 of leaf 0x40000004 EAX (`HV_X64_ENLIGHTENED_VMCS_RECOMMENDED`)
+        // - low two bytes of leaf 0x4000000a EAX (the enlightened VMCS version range)
+        let program = [
+            0xb9, 0x3a, 0x00, 0x00, 0x00, // mov ecx, 0x3a
+            0x0f, 0x32, // rdmsr
+            0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+            0xee, // out dx, al
+            0xb8, 0x04, 0x00, 0x00, 0x40, // mov eax, 0x40000004
+            0x0f, 0xa2, // cpuid
+            0xc1, 0xe8, 0x0e, // shr eax, 14
+            0x24, 0x01, // and al, 1
+            0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+            0xee, // out dx, al
+            0xb8, 0x0a, 0x00, 0x00, 0x40, // mov eax, 0x4000000a
+            0x0f, 0xa2, // cpuid
+            0x89, 0xc1, // mov ecx, eax
+            0xba, 0xf8, 0x03, 0x00, 0x00, // mov edx, 0x3f8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0xc1, 0xe9, 0x08, // shr ecx, 8
+            0x88, 0xc8, 0xee, // mov al, cl / out dx, al
+            0x0f, 0x0b, // ud2
+        ];
+        let (exit, console) = run_on_ports("hyperv-evmcs", &program, |config| {
+            config.hyperv = true;
+        });
+        assert_eq!(exit, VmExit::Shutdown);
+        assert_eq!(console.len(), 4);
+        assert_eq!(console[0], 0x5, "IA32_FEATURE_CONTROL not locked with VMX");
+        assert_eq!(console[1], 1, "enlightened VMCS not recommended");
+        assert!(
+            console[2] >= 1 && console[2] <= console[3],
+            "invalid enlightened VMCS version range: {:?}",
+            &console[2..4]
+        );
     }
 
     #[cfg(all(feature = "kvm", target_os = "linux"))]
