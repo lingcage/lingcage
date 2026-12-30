@@ -147,6 +147,14 @@ pub trait Vcpu: Send {
         Err(Error::Unsupported("enable_hyperv_synic"))
     }
 
+    /// Enable enlightened VMCS on the vCPU and return its `(min, max)`
+    /// version range, or `None` if the host has no enlightened VMCS.
+    /// Default returns `Unsupported`.
+    #[cfg(target_arch = "x86_64")]
+    fn enable_hyperv_enlightened_vmcs(&mut self) -> Result<Option<(u8, u8)>> {
+        Err(Error::Unsupported("enable_hyperv_enlightened_vmcs"))
+    }
+
     /// Write model specific registers by index in the given order, for a
     /// guest entered without firmware. Register refused by the vCPU is
     /// reported as `Error::Partial` with its index, the ones before it in
