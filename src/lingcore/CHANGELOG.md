@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- \[[#55](https://github.com/lingcage/lingcage/pull/55)\] Add
+  `Vcpu::enable_hyperv_enlightened_vmcs`: enable enlightened VMCS on an Intel KVM vCPU and return
+  its version range.
+
 ## 0.3.0
 
 ### Added

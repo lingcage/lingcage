@@ -435,6 +435,30 @@ impl Vcpu for KvmVcpu {
     }
 
     #[cfg(target_arch = "x86_64")]
+    fn enable_hyperv_enlightened_vmcs(&mut self) -> Result<Option<(u8, u8)>> {
+        let mut version = 0u16;
+        let cap = kvm_bindings::kvm_enable_cap {
+            cap: kvm_bindings::KVM_CAP_HYPERV_ENLIGHTENED_VMCS,
+            args: [std::ptr::from_mut(&mut version) as u64, 0, 0, 0],
+            ..Default::default()
+        };
+        // SAFETY: `args[0]` points to a live, writable `u16` for the duration
+        // of `KVM_ENABLE_CAP`, which copies the supported version range to it.
+        if let Err(error) = self.fd.enable_cap(&cap) {
+            if matches!(error.errno(), libc::EINVAL | libc::ENOTTY) {
+                return Ok(None);
+            }
+            return Err(kvm_err("KVM_ENABLE_CAP")(error));
+        }
+        let min = version as u8;
+        let max = (version >> 8) as u8;
+        if min == 0 || min > max {
+            return Ok(None);
+        }
+        Ok(Some((min, max)))
+    }
+
+    #[cfg(target_arch = "x86_64")]
     fn set_msrs(&mut self, msrs: &[(u32, u64)]) -> Result<()> {
         let entries = msrs
             .iter()
@@ -1121,6 +1145,69 @@ mod tests {
             vendor,
             "guest reads a vendor other than the one set"
         );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_feature_control_survives_cpuid() {
+        const FEATURE_CONTROL: u32 = 0x3a;
+        const VMX_ENABLED: u64 = 0x5;
+        const GPA: u64 = 0xffff_f000;
+        const INTEL_EBX: u32 = 0x756e_6547;
+        const INTEL_EDX: u32 = 0x4965_6e69;
+        const INTEL_ECX: u32 = 0x6c65_746e;
+
+        let hv = KvmHv::new().expect("open /dev/kvm");
+        let supported = hv.supported_cpuid().expect("supported cpuid");
+        let vendor = supported
+            .iter()
+            .find(|leaf| leaf.function == 0)
+            .expect("vendor leaf");
+        if (vendor.ebx, vendor.edx, vendor.ecx) != (INTEL_EBX, INTEL_EDX, INTEL_ECX) {
+            return;
+        }
+
+        let layout = Layout::from_size_align(PAGE, PAGE).expect("page-aligned layout");
+        // SAFETY: `layout` has non-zero size.
+        let host = unsafe { alloc_zeroed(layout) };
+        assert!(!host.is_null());
+        {
+            let vm = hv.create_vm().expect("guest");
+            let mem = vm.create_vm_memory().expect("address space");
+            let code = [
+                0x66, 0xb9, 0x3a, 0x00, 0x00, 0x00, // mov ecx, 0x3a
+                0x0f, 0x32, // rdmsr
+                0xe6, 0xf8, // out 0xf8, al
+                0xf4, // hlt
+            ];
+            // SAFETY: the allocation is one page and `code` fits at 0xff0.
+            unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), host.add(0xff0), code.len()) };
+            mem.mem_map(GPA, PAGE as u64, host as usize, MemMapOption::default())
+                .expect("map the reset vector");
+
+            let mut cpu = vm.create_vcpu(0).expect("vcpu 0");
+            if let Some((min, max)) = cpu
+                .enable_hyperv_enlightened_vmcs()
+                .expect("query enlightened VMCS")
+            {
+                assert!(min >= 1 && min <= max);
+            }
+            cpu.set_cpuid(&supported).expect("set cpuid");
+            cpu.set_msrs(&[(FEATURE_CONTROL, VMX_ENABLED)])
+                .expect("set feature control");
+            assert_eq!(
+                cpu.run(VmEntry::Run).expect("run"),
+                VmExit::Io {
+                    port: 0xf8,
+                    write: Some(VMX_ENABLED as u32),
+                    size: 1,
+                }
+            );
+        }
+
+        // SAFETY: `host` came from `alloc_zeroed` with `layout`, and the VM
+        // mapping it has been dropped above.
+        unsafe { dealloc(host, layout) };
     }
 
     #[cfg(target_arch = "x86_64")]
