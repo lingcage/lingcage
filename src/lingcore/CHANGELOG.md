@@ -7,6 +7,9 @@
 - \[[#56](https://github.com/lingcage/lingcage/pull/56)\] Add
   `Vcpu::enable_hyperv_enlightened_vmcs`: enable enlightened VMCS on an Intel KVM vCPU and return
   its version range.
+- \[[#56](https://github.com/lingcage/lingcage/pull/56)\] Support nested Hyper-V on x86_64: lock
+  `IA32_FEATURE_CONTROL` on Intel hosts, offer enlightened VMCS leaves under `--hyperv`, and name
+  unused legacy PM1a ports in the hardware-reduced FADT of a firmware guest with `--hyperv`.
 
 ## 0.3.0
 

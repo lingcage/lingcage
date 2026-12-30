@@ -103,6 +103,15 @@ const NO_VGA: u16 = 1 << 2;
 /// bus.
 const NO_CMOS_RTC: u16 = 1 << 5;
 
+/// Unused I/O ports named as the legacy PM1a event and control blocks in
+/// the hardware-reduced FADT when Hyper-V is offered. Windows' `hvloader`
+/// validates these fields before loading the nested hypervisor even
+/// though a conforming hardware-reduced guest ignores them.
+const REDUCED_PM1A_EVT_AT: u16 = 0x60c;
+const REDUCED_PM1A_EVT_LEN: u8 = 4;
+const REDUCED_PM1A_CNT_AT: u16 = 0x610;
+const REDUCED_PM1A_CNT_LEN: u8 = 2;
+
 /// One device named by the DSDT, with resources carried by its `_CRS`.
 ///
 /// The i8042 is not among them, since a `PNP0303` entry would make the
@@ -145,6 +154,8 @@ pub struct Parts {
     pub rtc: bool,
     /// Port base of the PM timer, `None` if it is not on the bus.
     pub timer: Option<u16>,
+    /// Set if legacy PM1a blocks are named in the hardware-reduced FADT.
+    pub legacy_pm1: bool,
     /// Port the reset register writes to.
     pub reset_port: u16,
     /// Value carried by the reset register.
@@ -280,6 +291,29 @@ fn lay_machine(laying: &mut Laying, namespace: u64, parts: &Parts) -> Result<u64
         .flag(Flags::SlpButton)
         .flag(Flags::ResetRegSup)
         .flag(Flags::HwReducedAcpi);
+    if parts.legacy_pm1 {
+        // `hvloader` rejects a hardware-reduced FADT whose legacy PM1a
+        // addresses are zero before it loads the Windows hypervisor.
+        // Name otherwise-unused ports; conforming guests ignore them.
+        table.pm1a_evt_blk = u32::from(REDUCED_PM1A_EVT_AT).into();
+        table.pm1_evt_len = REDUCED_PM1A_EVT_LEN;
+        table.x_pm1a_evt_blk = GAS::new(
+            AddressSpace::SystemIo,
+            u32::BITS as u8,
+            0,
+            AccessSize::WordAccess,
+            u64::from(REDUCED_PM1A_EVT_AT),
+        );
+        table.pm1a_cnt_blk = u32::from(REDUCED_PM1A_CNT_AT).into();
+        table.pm1_cnt_len = REDUCED_PM1A_CNT_LEN;
+        table.x_pm1a_cnt_blk = GAS::new(
+            AddressSpace::SystemIo,
+            u16::BITS as u8,
+            0,
+            AccessSize::WordAccess,
+            u64::from(REDUCED_PM1A_CNT_AT),
+        );
+    }
     // One port takes sleep control and reads sleep status.
     let sleep = GAS::new(
         AddressSpace::SystemIo,
@@ -482,6 +516,7 @@ mod tests {
             sleep: 0x600,
             rtc: false,
             timer: None,
+            legacy_pm1: false,
             reset_port: 0x64,
             reset_value: 0xfe,
             console: Named {
@@ -616,9 +651,13 @@ mod tests {
     const SCI_INT: u64 = 46;
     const PM1A_EVT_BLK: u64 = 56;
     const PM1A_CNT_BLK: u64 = 64;
+    const PM1_EVT_LEN: u64 = 88;
+    const PM1_CNT_LEN: u64 = 89;
     const FLAGS: u64 = 112;
     const RESET_REG: u64 = 116;
     const RESET_VALUE: u64 = 128;
+    const X_PM1A_EVT_BLK: u64 = 148;
+    const X_PM1A_CNT_BLK: u64 = 172;
     const SLEEP_CONTROL_REG: u64 = 244;
     const SLEEP_STATUS_REG: u64 = 256;
 
@@ -670,6 +709,42 @@ mod tests {
             u64::from(parts.reset_port)
         );
         assert_eq!(read(&ram, machine + RESET_VALUE, 1)[0], parts.reset_value);
+    }
+
+    #[test]
+    fn test_fadt_legacy_pm1_blocks() {
+        let ram = ram();
+        lay(
+            &ram,
+            &Parts {
+                legacy_pm1: true,
+                ..parts()
+            },
+        )
+        .expect("lay tables");
+        let machine = machine_table(&ram);
+        let long = |at: u64| u32::from_le_bytes(read(&ram, machine + at, 4).try_into().unwrap());
+        let port = |at: u64| {
+            let register = read(&ram, machine + at, 12);
+            assert_eq!(register[0], AddressSpace::SystemIo as u8, "not a port");
+            assert_eq!(register[3], AccessSize::WordAccess as u8, "not word access");
+            u64::from_le_bytes(register[4..12].try_into().expect("eight bytes"))
+        };
+
+        assert_ne!(long(FLAGS) & Flags::HwReducedAcpi as u32, 0);
+        assert_eq!(long(PM1A_EVT_BLK), u32::from(REDUCED_PM1A_EVT_AT));
+        assert_eq!(long(PM1A_CNT_BLK), u32::from(REDUCED_PM1A_CNT_AT));
+        assert_eq!(
+            read(&ram, machine + PM1_EVT_LEN, 1)[0],
+            REDUCED_PM1A_EVT_LEN
+        );
+        assert_eq!(
+            read(&ram, machine + PM1_CNT_LEN, 1)[0],
+            REDUCED_PM1A_CNT_LEN
+        );
+        assert_eq!(port(X_PM1A_EVT_BLK), u64::from(REDUCED_PM1A_EVT_AT));
+        assert_eq!(port(X_PM1A_CNT_BLK), u64::from(REDUCED_PM1A_CNT_AT));
+        assert_eq!(read(&ram, machine + SCI_INT, 2), [0, 0]);
     }
 
     #[test]
