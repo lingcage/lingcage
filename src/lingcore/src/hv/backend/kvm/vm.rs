@@ -279,7 +279,9 @@ impl Vm for KvmVm {
 
     #[cfg(target_arch = "riscv64")]
     fn set_irqchip_state(&self, state: &StateBlob) -> Result<()> {
-        self.platform.aia("set_irqchip_state")?.restore(state)
+        self.platform
+            .aia("set_irqchip_state")?
+            .restore(&self.fd, state)
     }
 
     #[cfg(target_arch = "riscv64")]
